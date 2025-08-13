@@ -1,0 +1,605 @@
+<!DOCTYPE html>
+<html lang="zh-HK">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>食記AI — 自然語言飲食日誌</title>
+  <meta name="description" content="以自然語言快速記錄飲食，AI/離線估算營養，支援日曆匯出 (.ics)" />
+  <script src="https://cdn.tailwindcss.com"></script>
+</head>
+<body class="bg-gradient-to-b from-white to-slate-50 text-slate-800">
+  <div id="root"></div>
+
+  <!-- React + ReactDOM (UMD) -->
+  <script src="https://cdn.jsdelivr.net/npm/react@18/umd/react.production.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/react-dom@18/umd/react-dom.production.min.js"></script>
+  <!-- Babel for on-the-fly JSX transform (dev use). If you later deploy with a bundler, remove this and prebuild. -->
+  <script src="https://cdn.jsdelivr.net/npm/@babel/standalone@7/babel.min.js"></script>
+
+  <script type="text/babel">
+    const { useEffect, useMemo, useState } = React;
+
+    // 小工具：隨機 ID
+    const uid = () => Math.random().toString(36).slice(2) + Date.now().toString(36);
+
+    // 型別參考（註解用）
+    // Meal: "早餐" | "午餐" | "晚餐" | "小食" | "未知"
+
+    // 本地儲存 Key
+    const LS_ENTRIES = "dietlog.entries.v1";
+    const LS_SETTINGS = "dietlog.settings.v1";
+
+    // —— 離線營養資料（簡表；100g 可食部，熟）——
+    const FOOD_DB = [
+      { keys: ["雞翼", "雞中翼", "雞翼(連皮)"], kcal: 210, p: 27, f: 12, c: 0 },
+      { keys: ["雞腿", "雞髀", "雞腿肉"], kcal: 209, p: 26, f: 10, c: 0 },
+      { keys: ["雞胸", "雞胸肉"], kcal: 165, p: 31, f: 3.6, c: 0 },
+      { keys: ["牛胸", "牛腩", "牛胸肉"], kcal: 250, p: 26, f: 17, c: 0 },
+      { keys: ["白飯", "米飯", "飯"], kcal: 130, p: 2.7, f: 0.3, c: 28 },
+      { keys: ["麵包", "方包"], kcal: 265, p: 9, f: 3.2, c: 49 },
+      { keys: ["雞蛋", "蛋"], kcal: 155, p: 13, f: 11, c: 1.1 }, // 100g；一隻約 50g
+      { keys: ["牛扒", "牛排"], kcal: 250, p: 26, f: 17, c: 0 },
+      { keys: ["三文魚", "鮭魚"], kcal: 208, p: 20, f: 13, c: 0 },
+      { keys: ["意粉", "義大利麵"], kcal: 158, p: 5.8, f: 0.9, c: 31 },
+    ];
+
+    function findFoodMacroByName(name) {
+      const n = name.toLowerCase();
+      for (const row of FOOD_DB) {
+        for (const k of row.keys) {
+          if (n.includes(k.toLowerCase())) return row;
+        }
+      }
+      return null;
+    }
+
+    // —— 日期工具 ——
+    const pad = (n) => String(n).padStart(2, "0");
+    const toDateISO = (d) => \`\${d.getFullYear()}-\${pad(d.getMonth() + 1)}-\${pad(d.getDate())}\`;
+
+    // 解析「上星期四／尋日／前日／今日／聽日」與「YYYY-MM-DD」等；否則傳回 null。
+    function parseCantoneseDate(text) {
+      const now = new Date();
+      const t = text.replace(/\\s+/g, "");
+
+      // 絕對日期：YYYY-MM-DD 或 YYYY/MM/DD
+      const abs = t.match(/(20\\d{2})[-\\/]?(\\d{1,2})[-\\/]?(\\d{1,2})/);
+      if (abs) {
+        const y = +abs[1];
+        const m = +abs[2] - 1;
+        const d = +abs[3];
+        const dt = new Date(y, m, d);
+        if (!isNaN(dt.getTime())) return dt;
+      }
+
+      // 今日／尋日／前日／聽日
+      if (/(今日|今天)/.test(t)) return new Date(now.getFullYear(), now.getMonth(), now.getDate());
+      if (/(尋日|昨天|昨晚)/.test(t)) return new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+      if (/(前日|前天)/.test(t)) return new Date(now.getFullYear(), now.getMonth(), now.getDate() - 2);
+      if (/(聽日|明天|明日)/.test(t)) return new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+
+      // 上星期X / 上禮拜X / 上個禮拜X
+      const wk = t.match(/上(個)?(星(期)?|禮拜)(一|二|三|四|五|六|日|天)/);
+      if (wk) {
+        const map = { "一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "日": 0, "天": 0 };
+        const targetWeekday = map[wk[4]]; // 0=日 ... 6=六
+        const d = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+        // 取上週的 targetWeekday
+        const currentWeekday = d.getDay();
+        const diffToLastWeek = 7 + currentWeekday - targetWeekday; // 至上一次該星期幾的距離
+        d.setDate(d.getDate() - diffToLastWeek);
+        return d;
+      }
+
+      return null;
+    }
+
+    function guessMeal(text) {
+      const s = text.toLowerCase();
+      if (/早餐|早上|morning|breakfast/.test(s)) return "早餐";
+      if (/午餐|中午|noon|lunch/.test(s)) return "午餐";
+      if (/晚餐|夜晚|dinner|supper|夜宵|宵夜/.test(s)) return "晚餐";
+      if (/點心|加餐|零食|snack/.test(s)) return "小食";
+      return "未知";
+    }
+
+    function todayISO() { return toDateISO(new Date()); }
+
+    // —— AI 請求（預設離線） ——
+    async function analyzeWithAI(settings, text, date) {
+      const mealHint = guessMeal(text);
+      const dateISO = toDateISO(date);
+
+      // 離線模式：使用簡表 + 粗略份量推估
+      if (!settings || settings.provider === "offline" || !settings.apiKey) {
+        const items = offlineEstimate(text);
+        const totals = items.reduce((a, b) => ({
+          calories: a.calories + (b.calories || 0),
+          protein: a.protein + (b.protein || 0),
+          fat: a.fat + (b.fat || 0),
+          carbs: a.carbs + (b.carbs || 0),
+        }), { calories: 0, protein: 0, fat: 0, carbs: 0 });
+        return {
+          meal: mealHint,
+          dateISO,
+          items,
+          totals,
+          source: "估算",
+        };
+      }
+
+      const sysPrompt = \`你是一個營養師兼資料抽取器。只輸出 JSON，不要解釋。餐別用繁體（早餐/午餐/晚餐/小食/未知）。若未提日期，使用 \${dateISO}。\`;
+      const userPrompt = \`請解析：\${text}\`;
+
+      const baseUrl = (settings.baseUrl || "https://api.openai.com/v1").replace(/\\/$/, "");
+      const url = \`\${baseUrl}/chat/completions\`;
+      const headers = { "Content-Type": "application/json", "Authorization": \`Bearer \${settings.apiKey}\` };
+      if (settings.organization) headers["OpenAI-Organization"] = settings.organization;
+      const body = {
+        model: settings.model || "gpt-4o-mini",
+        messages: [ { role: "system", content: sysPrompt }, { role: "user", content: userPrompt } ],
+        temperature: 0.2,
+        response_format: { type: "json_object" },
+      };
+
+      try {
+        const resp = await fetch(url, { method: "POST", headers, body: JSON.stringify(body) });
+        if (!resp.ok) throw new Error(\`HTTP \${resp.status}\`);
+        const data = await resp.json();
+        const content = data?.choices?.[0]?.message?.content;
+        const parsed = JSON.parse(content);
+
+        const meal = ["早餐","午餐","晚餐","小食","未知"].includes(parsed.meal) ? parsed.meal : (mealHint || "未知");
+        const result = {
+          meal,
+          dateISO: parsed.dateISO || dateISO,
+          items: Array.isArray(parsed.items) ? parsed.items : [],
+          totals: parsed.totals || { calories: 0, protein: 0, fat: 0, carbs: 0 },
+          source: "AI",
+        };
+        return result;
+      } catch (e) {
+        console.warn("AI 解析失敗，改用離線估算：", e);
+        const items = offlineEstimate(text);
+        const totals = items.reduce((a, b) => ({
+          calories: a.calories + (b.calories || 0),
+          protein: a.protein + (b.protein || 0),
+          fat: a.fat + (b.fat || 0),
+          carbs: a.carbs + (b.carbs || 0),
+        }), { calories: 0, protein: 0, fat: 0, carbs: 0 });
+        return { meal: mealHint, dateISO, items, totals, source: "估算" };
+      }
+    }
+
+    // —— 離線估算器 ——
+    function parsePortion(text) {
+      const mGram = text.match(/(\\d+(?:\\.\\d+)?)\\s*(g|克)/i);
+      if (mGram) return { grams: parseFloat(mGram[1]) };
+      const mBowl = text.match(/(\\d+(?:\\.\\d+)?)\\s*(碗|bowl)/i);
+      if (mBowl) return { grams: parseFloat(mBowl[1]) * 160 }; // 一碗飯約 160g
+      const mPieces = text.match(/(\\d+(?:\\.\\d+)?)\\s*(隻|件|塊|片)/);
+      if (mPieces) return { pieces: parseFloat(mPieces[1]) };
+      return {};
+    }
+
+    function offlineEstimate(text) {
+      const chunks = text
+        .replace(/[，、]/g, ",")
+        .replace(/(和|同|加|以及|跟)/g, ",")
+        .split(",")
+        .map(s => s.trim())
+        .filter(Boolean);
+
+      const items = [];
+      for (const ch of chunks) {
+        const base = findFoodMacroByName(ch);
+        if (!base) continue;
+        const p = parsePortion(ch);
+        let grams = p.grams ?? (p.pieces ? p.pieces * (ch.includes("雞蛋") || ch.includes("蛋") ? 50 : 40) : 100);
+        if (grams < 1) grams = 100;
+        const factor = grams / 100;
+        items.push({
+          name: ch,
+          grams: Math.round(grams),
+          calories: Math.round(base.kcal * factor),
+          protein: +(base.p * factor).toFixed(1),
+          fat: +(base.f * factor).toFixed(1),
+          carbs: +(base.c * factor).toFixed(1),
+        });
+      }
+      if (!items.length) return [{ name: text, grams: 0, calories: 0, protein: 0, fat: 0, carbs: 0 }];
+      return items;
+    }
+
+    // —— ICS 匯出（同時提供文字視窗備援） ——
+    function buildICS(entries, title = "飲食紀錄") {
+      const escapeText = (s) => String(s).replace(/\\\\/g, "\\\\\\\\").replace(/\\n/g, "\\\\n").replace(/, /g, ",");
+      const lines = ["BEGIN:VCALENDAR", "VERSION:2.0", "PRODID:-//DietLog AI//ZH-HK//"];
+      for (const e of entries) {
+        const dt = new Date(\`\${e.dateISO}T08:00:00\`);
+        const dtstamp = dt.toISOString().replace(/[-:]/g, "").replace(/\\..+/, "Z");
+        const uidStr = \`\${e.id}@dietlog.local\`;
+        const summary = \`\${e.meal || "飲食"}：\${Math.round(e.calories)} kcal，P\${Math.round(e.protein)} F\${Math.round(e.fat)} C\${Math.round(e.carbs)}\`;
+        const desc = e.items.map(it => \`\${it.name}\${it.grams? \` \${it.grams}g\` : ""} — \${it.calories||0}kcal, P\${it.protein||0} F\${it.fat||0} C\${it.carbs||0}\`).join("\\n");
+        lines.push("BEGIN:VEVENT", \`UID:\${uidStr}\`, \`DTSTAMP:\${dtstamp}\`, \`DTSTART:\${dtstamp}\`, \`SUMMARY:\${escapeText(summary)}\`, \`DESCRIPTION:\${escapeText(desc)}\`, "END:VEVENT");
+      }
+      lines.push("END:VCALENDAR");
+      return lines.join("\\r\\n");
+    }
+
+    function download(filename, content, mime = "text/plain;charset=utf-8") {
+      try {
+        const blob = new Blob([content], { type: mime });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url; a.download = filename;
+        document.body.appendChild(a); a.click();
+        URL.revokeObjectURL(url); a.remove();
+        return true;
+      } catch (e) {
+        console.warn("下載失敗：", e);
+        return false;
+      }
+    }
+
+    // 月曆工具
+    function getMonthGrid(year, month) {
+      const first = new Date(year, month, 1);
+      const start = new Date(year, month, 1 - ((first.getDay() + 6) % 7)); // 週一起
+      const days = [];
+      for (let i = 0; i < 42; i++) days.push(new Date(start.getFullYear(), start.getMonth(), start.getDate() + i));
+      return days;
+    }
+
+    function classNames(...xs) { return xs.filter(Boolean).join(" "); }
+
+    function App() {
+      const [raw, setRaw] = useState("");
+      const [entries, setEntries] = useState([]); // Entry[]
+      const [settings, setSettings] = useState({ provider: "offline" }); // 預設離線
+      const [busy, setBusy] = useState(false);
+      const [showSettings, setShowSettings] = useState(false);
+      const [errorMsg, setErrorMsg] = useState("");
+      const [icsText, setIcsText] = useState("");
+      const [showICS, setShowICS] = useState(false);
+
+      const today = new Date();
+      const [ym, setYM] = useState({ y: today.getFullYear(), m: today.getMonth() });
+      const [selectedDateISO, setSelectedDateISO] = useState(todayISO());
+
+      // localStorage
+      useEffect(() => {
+        try { const e = JSON.parse(localStorage.getItem(LS_ENTRIES) || "[]"); if (Array.isArray(e)) setEntries(e); } catch {}
+        try { const s = JSON.parse(localStorage.getItem(LS_SETTINGS) || "{}"); if (s && s.provider) setSettings(s); } catch {}
+      }, []);
+      useEffect(() => { localStorage.setItem(LS_ENTRIES, JSON.stringify(entries)); }, [entries]);
+      useEffect(() => { localStorage.setItem(LS_SETTINGS, JSON.stringify(settings)); }, [settings]);
+
+      const selectedDate = useMemo(() => new Date(selectedDateISO + "T12:00:00"), [selectedDateISO]);
+
+      const dayEntries = useMemo(() => entries.filter(e => e.dateISO === selectedDateISO).sort((a,b)=>a.createdAt-b.createdAt), [entries, selectedDateISO]);
+      const dayTotals = useMemo(() => dayEntries.reduce((a, b) => ({
+        calories: a.calories + (b.calories || 0),
+        protein: a.protein + (b.protein || 0),
+        fat: a.fat + (b.fat || 0),
+        carbs: a.carbs + (b.carbs || 0),
+      }), { calories: 0, protein: 0, fat: 0, carbs: 0 }), [dayEntries]);
+
+      const monthDays = useMemo(() => getMonthGrid(ym.y, ym.m), [ym]);
+
+      async function handleAnalyze() {
+        if (!raw.trim()) return;
+        setBusy(true); setErrorMsg("");
+        try {
+          const maybeDate = parseCantoneseDate(raw);
+          const date = maybeDate || selectedDate;
+          let result;
+          try {
+            result = await analyzeWithAI(settings, raw, date);
+          } catch (err) {
+            setErrorMsg(\`AI 連線失敗，已自動改用離線估算（\${err?.message||'未知錯誤'}）。\`);
+            const items = offlineEstimate(raw);
+            const totals = items.reduce((a, b) => ({ calories: a.calories + (b.calories || 0), protein: a.protein + (b.protein || 0), fat: a.fat + (b.fat || 0), carbs: a.carbs + (b.carbs || 0) }), { calories: 0, protein: 0, fat: 0, carbs: 0 });
+            result = { meal: guessMeal(raw), dateISO: toDateISO(date), items, totals, source: "估算" };
+          }
+          const entry = { id: uid(), text: raw.trim(), dateISO: result.dateISO, meal: result.meal, calories: Math.round(result.totals.calories || 0), protein: +(result.totals.protein || 0).toFixed(1), fat: +(result.totals.fat || 0).toFixed(1), carbs: +(result.totals.carbs || 0).toFixed(1), items: result.items || [], source: result.source, createdAt: Date.now() };
+          setEntries(prev => [...prev, entry]); setRaw(""); setSelectedDateISO(entry.dateISO);
+        } finally { setBusy(false); }
+      }
+
+      function deleteEntry(id) { setEntries(prev => prev.filter(e => e.id !== id)); }
+
+      function exportDayICS() {
+        const ics = buildICS(dayEntries, \`飲食紀錄-\${selectedDateISO}\`);
+        const ok = download(\`diet-\${selectedDateISO}.ics\`, ics, "text/calendar;charset=utf-8");
+        if (!ok) { setIcsText(ics); setShowICS(true); }
+      }
+      function exportMonthICS() {
+        const monthISO = \`\${ym.y}-\${pad(ym.m+1)}\`;
+        const monthEntries = entries.filter(e => e.dateISO.startsWith(monthISO));
+        const ics = buildICS(monthEntries, \`飲食紀錄-\${monthISO}\`);
+        const ok = download(\`diet-\${monthISO}.ics\`, ics, "text/calendar;charset=utf-8");
+        if (!ok) { setIcsText(ics); setShowICS(true); }
+      }
+
+      function resetAll() {
+        if (!confirm("確定要清空所有紀錄？這個動作無法還原。")) return;
+        setEntries([]);
+      }
+
+      return (
+        <div className="min-h-screen">
+          <header className="sticky top-0 z-10 backdrop-blur bg-white/70 border-b border-slate-200">
+            <div className="max-w-6xl mx-auto px-4 py-3 flex items-center justify-between">
+              <div className="flex items-center gap-3">
+                <div className="w-9 h-9 rounded-2xl bg-slate-900 text-white grid place-items-center text-lg font-bold">食</div>
+                <div>
+                  <h1 className="text-xl font-semibold">食記AI</h1>
+                  <p className="text-xs text-slate-500">自然語言飲食日誌 × AI 營養分析 × 日曆匯出</p>
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <button onClick={()=>setShowSettings(true)} className="px-3 py-1.5 rounded-xl bg-slate-900 text-white hover:bg-slate-800 shadow-sm">設定</button>
+                <button onClick={resetAll} className="px-3 py-1.5 rounded-xl border border-slate-300 hover:bg-slate-100">清空</button>
+              </div>
+            </div>
+            {errorMsg && (
+              <div className="bg-amber-50 border-t border-amber-200 text-amber-800 text-sm">
+                <div className="max-w-6xl mx-auto px-4 py-2">{errorMsg}</div>
+              </div>
+            )}
+          </header>
+
+          <main className="max-w-6xl mx-auto px-4 py-6 grid lg:grid-cols-5 gap-6">
+            {/* 左：輸入與當日清單 */}
+            <section className="lg:col-span-3 space-y-4">
+              <div className="rounded-2xl border border-slate-200 bg-white shadow-sm p-4">
+                <div className="flex items-center justify-between mb-3">
+                  <h2 className="font-semibold">快速紀錄</h2>
+                  <div className="text-xs text-slate-500">選擇日期：
+                    <input type="date" value={selectedDateISO} onChange={e=>setSelectedDateISO(e.target.value)} className="ml-2 border rounded-lg px-2 py-1 text-xs"/>
+                  </div>
+                </div>
+
+                <textarea
+                  value={raw}
+                  onChange={(e)=>setRaw(e.target.value)}
+                  onKeyDown={(e)=>{ if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) handleAnalyze(); }}
+                  placeholder={"例子：上星期四食咗三隻雞翼同一碗白飯；今晚食咗350g牛扒加沙律；早餐一個麵包兩隻蛋"}
+                  className="w-full min-h-[120px] rounded-xl border border-slate-300 focus:outline-none focus:ring-2 focus:ring-slate-400 px-3 py-2"
+                />
+                <div className="flex items-center justify-between mt-3">
+                  <div className="text-xs text-slate-500">提示：按 <kbd className="px-1 border rounded">⌘/Ctrl</kbd> + <kbd className="px-1 border rounded">Enter</kbd> 送出</div>
+                  <button onClick={handleAnalyze} disabled={busy || !raw.trim()} className={classNames("px-4 py-2 rounded-xl text-white shadow-sm", busy?"bg-slate-400":"bg-slate-900 hover:bg-slate-800")}>{busy?"分析中…":"AI 分析並記錄"}</button>
+                </div>
+              </div>
+
+              <div className="rounded-2xl border border-slate-200 bg-white shadow-sm p-4">
+                <div className="flex items-center justify-between mb-2">
+                  <h3 className="font-semibold">{selectedDateISO} 的紀錄</h3>
+                  <div className="flex items-center gap-2">
+                    <button onClick={exportDayICS} className="px-3 py-1.5 rounded-xl border border-slate-300 hover:bg-slate-100">匯出當日 ICS</button>
+                    <button onClick={()=>{ setIcsText(buildICS(dayEntries, \`飲食紀錄-\${selectedDateISO}\`)); setShowICS(true); }} className="px-3 py-1.5 rounded-xl border border-slate-300 hover:bg-slate-100">顯示 ICS 文字</button>
+                  </div>
+                </div>
+
+                {!dayEntries.length && (
+                  <p className="text-sm text-slate-500">暫無紀錄。可在上方輸入自然語言，例如「上星期四食咗雞翼」。</p>
+                )}
+
+                <ul className="space-y-3">
+                  {dayEntries.map(e => (
+                    <li key={e.id} className="border border-slate-200 rounded-xl p-3 hover:shadow-sm">
+                      <div className="flex items-center justify-between">
+                        <div className="font-medium">{e.meal}・{e.source === 'AI' ? 'AI' : '離線估算'}</div>
+                        <button onClick={()=>deleteEntry(e.id)} className="text-xs text-red-600 hover:underline">刪除</button>
+                      </div>
+                      <div className="text-sm text-slate-600 mt-1">{e.text}</div>
+                      <div className="mt-2 grid sm:grid-cols-4 gap-2 text-sm">
+                        <div className="rounded-lg bg-slate-50 p-2 border"><div className="text-xs text-slate-500">熱量</div><div className="text-lg font-semibold">{e.calories} kcal</div></div>
+                        <div className="rounded-lg bg-slate-50 p-2 border"><div className="text-xs text-slate-500">蛋白質</div><div className="text-lg font-semibold">{e.protein} g</div></div>
+                        <div className="rounded-lg bg-slate-50 p-2 border"><div className="text-xs text-slate-500">脂肪</div><div className="text-lg font-semibold">{e.fat} g</div></div>
+                        <div className="rounded-lg bg-slate-50 p-2 border"><div className="text-xs text-slate-500">碳水</div><div className="text-lg font-semibold">{e.carbs} g</div></div>
+                      </div>
+                      {!!e.items?.length && (
+                        <details className="mt-2">
+                          <summary className="cursor-pointer text-sm text-slate-600">查看項目明細</summary>
+                          <div className="overflow-x-auto mt-2">
+                            <table className="w-full text-sm border">
+                              <thead>
+                                <tr className="bg-slate-50 text-left">
+                                  <th className="p-2 border">食物</th>
+                                  <th className="p-2 border">克數</th>
+                                  <th className="p-2 border">熱量</th>
+                                  <th className="p-2 border">蛋白質</th>
+                                  <th className="p-2 border">脂肪</th>
+                                  <th className="p-2 border">碳水</th>
+                                </tr>
+                              </thead>
+                              <tbody>
+                                {e.items.map((it, idx) => (
+                                  <tr key={idx}>
+                                    <td className="p-2 border whitespace-nowrap">{it.name}</td>
+                                    <td className="p-2 border">{it.grams ?? "-"}</td>
+                                    <td className="p-2 border">{it.calories ?? "-"}</td>
+                                    <td className="p-2 border">{it.protein ?? "-"}</td>
+                                    <td className="p-2 border">{it.fat ?? "-"}</td>
+                                    <td className="p-2 border">{it.carbs ?? "-"}</td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        </details>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+
+                {!!dayEntries.length && (
+                  <div className="mt-4 p-3 rounded-xl bg-slate-900 text-white grid sm:grid-cols-4 gap-2">
+                    <div>
+                      <div className="text-xs text-white/60">當日總熱量</div>
+                      <div className="text-2xl font-semibold">{Math.round(dayTotals.calories)} kcal</div>
+                    </div>
+                    <div>
+                      <div className="text-xs text-white/60">蛋白質</div>
+                      <div className="text-2xl font-semibold">{Math.round(dayTotals.protein)} g</div>
+                    </div>
+                    <div>
+                      <div className="text-xs text-white/60">脂肪</div>
+                      <div className="text-2xl font-semibold">{Math.round(dayTotals.fat)} g</div>
+                    </div>
+                    <div>
+                      <div className="text-xs text-white/60">碳水</div>
+                      <div className="text-2xl font-semibold">{Math.round(dayTotals.carbs)} g</div>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </section>
+
+            {/* 右：月曆 */}
+            <aside className="lg:col-span-2 space-y-4">
+              <div className="rounded-2xl border border-slate-200 bg-white shadow-sm p-4">
+                <div className="flex items-center justify-between mb-2">
+                  <h3 className="font-semibold">月曆</h3>
+                  <div className="flex items-center gap-2">
+                    <button onClick={()=>setYM(v=>({ y: v.m===0? v.y-1 : v.y, m: v.m===0? 11 : v.m-1 }))} className="px-3 py-1.5 rounded-xl border">上一月</button>
+                    <div className="text-sm font-medium w-32 text-center">{ym.y} 年 {ym.m+1} 月</div>
+                    <button onClick={()=>setYM(v=>({ y: v.m===11? v.y+1 : v.y, m: v.m===11? 0 : v.m+1 }))} className="px-3 py-1.5 rounded-xl border">下一月</button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-7 gap-2 text-xs mb-2 text-slate-500">
+                  {['一','二','三','四','五','六','日'].map(d=> <div key={d} className="text-center">週{d}</div>)}
+                </div>
+                <div className="grid grid-cols-7 gap-2">
+                  {monthDays.map((d, i)=>{
+                    const iso = toDateISO(d);
+                    const inMonth = d.getMonth() === ym.m;
+                    const list = entries.filter(e => e.dateISO === iso);
+                    const kcal = list.reduce((a,b)=> a + (b.calories||0), 0);
+                    const isSel = iso === selectedDateISO;
+                    return (
+                      <button key={i} onClick={()=>setSelectedDateISO(iso)} className={classNames("rounded-xl p-2 border text-left hover:shadow-sm", inMonth?"bg-white":"bg-slate-50 text-slate-400", isSel && "ring-2 ring-slate-900")}>
+                        <div className="flex items-center justify-between">
+                          <div className="text-sm font-medium">{d.getDate()}</div>
+                          {!!kcal && <div className="text-[10px] px-1.5 py-0.5 rounded bg-slate-900 text-white">{Math.round(kcal)} kcal</div>}
+                        </div>
+                        <div className="mt-1 space-y-1">
+                          {list.slice(0,3).map(e=> (
+                            <div key={e.id} className="text-[11px] truncate text-slate-600">{e.meal}・{e.calories} kcal</div>
+                          ))}
+                          {list.length > 3 && <div className="text-[10px] text-slate-400">… 另有 {list.length-3} 筆</div>}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="mt-3 flex items-center justify-between">
+                  <button onClick={()=>{ setYM({ y: today.getFullYear(), m: today.getMonth() }); setSelectedDateISO(todayISO()); }} className="px-3 py-1.5 rounded-xl border">回到今日</button>
+                  <div className="flex items-center gap-2">
+                    <button onClick={exportMonthICS} className="px-3 py-1.5 rounded-xl border">匯出本月 ICS</button>
+                    <button onClick={()=>{ const ics = buildICS(entries.filter(e=>e.dateISO.startsWith(\`\${ym.y}-\${pad(ym.m+1)}\`)), \`飲食紀錄-\${ym.y}-\${pad(ym.m+1)}\`); setIcsText(ics); setShowICS(true); }} className="px-3 py-1.5 rounded-xl border">顯示本月 ICS</button>
+                  </div>
+                </div>
+              </div>
+
+              <div className="rounded-2xl border border-slate-200 bg-white shadow-sm p-4">
+                <h3 className="font-semibold mb-2">使用小貼士</h3>
+                <ul className="list-disc pl-5 text-sm text-slate-600 space-y-1">
+                  <li>可用口語：例如「<span className="font-medium">上星期四食咗三隻雞翼同一碗白飯</span>」。會自動寫入「上星期四」的日期。</li>
+                  <li>如要指定克數：打「<span className="font-medium">牛扒 350g</span>」。</li>
+                  <li>未設定 API Key 時，系統使用離線估算（較粗略）。設定好 API 後準確度更高。</li>
+                  <li>若在某些環境被阻擋下載 .ics，按「顯示 ICS 文字」複製到行事曆即可。</li>
+                </ul>
+              </div>
+            </aside>
+          </main>
+
+          {/* 設定對話框 */}
+          {showSettings && (
+            <div className="fixed inset-0 bg-black/30 grid place-items-center p-4" onClick={()=>setShowSettings(false)}>
+              <div className="max-w-lg w-full rounded-2xl bg-white p-5 shadow-xl" onClick={e=>e.stopPropagation()}>
+                <div className="flex items-center justify-between mb-3">
+                  <h3 className="text-lg font-semibold">AI / 系統設定</h3>
+                  <button onClick={()=>setShowSettings(false)} className="text-slate-500 hover:text-slate-700">✕</button>
+                </div>
+
+                <div className="space-y-3">
+                  <div>
+                    <label className="block text-sm font-medium mb-1">模式</label>
+                    <div className="grid grid-cols-3 gap-2 text-sm">
+                      <button onClick={()=>setSettings(s=>({ ...s, provider: "offline", apiKey: "" }))} className={classNames("px-3 py-2 rounded-xl border", settings.provider==='offline' && 'bg-slate-900 text-white')}>離線估算</button>
+                      <button onClick={()=>setSettings(s=>({ ...s, provider: "openai", baseUrl: "https://api.openai.com/v1" }))} className={classNames("px-3 py-2 rounded-xl border", settings.provider==='openai' && 'bg-slate-900 text-white')}>OpenAI 官方</button>
+                      <button onClick={()=>setSettings(s=>({ ...s, provider: "compatible" }))} className={classNames("px-3 py-2 rounded-xl border", settings.provider==='compatible' && 'bg-slate-900 text-white')}>OpenAI 兼容</button>
+                    </div>
+                    <p className="text-xs text-slate-500 mt-1">* 兼容模式可用於 DeepSeek / DeepInfra 等 OpenAI 介面相容供應商（填入 Base URL + Model）。</p>
+                  </div>
+
+                  {settings.provider !== 'offline' && (
+                    <>
+                      <div>
+                        <label className="block text-sm font-medium mb-1">API Key</label>
+                        <input type="password" placeholder="sk-..." value={settings.apiKey||''} onChange={e=>setSettings(s=>({ ...s, apiKey: e.target.value }))} className="w-full border rounded-xl px-3 py-2"/>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-sm font-medium mb-1">Base URL</label>
+                          <input type="text" placeholder="https://api.openai.com/v1" value={settings.baseUrl||''} onChange={e=>setSettings(s=>({ ...s, baseUrl: e.target.value }))} className="w-full border rounded-xl px-3 py-2"/>
+                        </div>
+                        <div>
+                          <label className="block text-sm font-medium mb-1">Model</label>
+                          <input type="text" placeholder="gpt-4o-mini / deepseek-chat / ..." value={settings.model||''} onChange={e=>setSettings(s=>({ ...s, model: e.target.value }))} className="w-full border rounded-xl px-3 py-2"/>
+                        </div>
+                      </div>
+
+                      {settings.provider==='openai' && (
+                        <div>
+                          <label className="block text-sm font-medium mb-1">OpenAI Organization（可選）</label>
+                          <input type="text" placeholder="org_...（如有）" value={settings.organization||''} onChange={e=>setSettings(s=>({ ...s, organization: e.target.value }))} className="w-full border rounded-xl px-3 py-2"/>
+                        </div>
+                      )}
+                    </>
+                  )}
+
+                  <div className="pt-2 flex items-center justify-between">
+                    <div className="text-xs text-slate-500">資料僅儲存在你的瀏覽器。可隨時在「清空」移除。</div>
+                    <button onClick={()=>setShowSettings(false)} className="px-4 py-2 rounded-xl bg-slate-900 text-white">完成</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* ICS 文字視窗（下載失敗或手動查看時使用） */}
+          {showICS && (
+            <div className="fixed inset-0 bg-black/30 grid place-items-center p-4" onClick={()=>setShowICS(false)}>
+              <div className="max-w-3xl w-full rounded-2xl bg-white p-5 shadow-xl" onClick={e=>e.stopPropagation()}>
+                <div className="flex items-center justify-between mb-3">
+                  <h3 className="text-lg font-semibold">ICS 內容（可複製）</h3>
+                  <button onClick={()=>setShowICS(false)} className="text-slate-500 hover:text-slate-700">✕</button>
+                </div>
+                <textarea className="w-full h-72 border rounded-xl p-3 text-xs font-mono" value={icsText} onChange={()=>{}} readOnly></textarea>
+                <div className="mt-3 flex items-center justify-end gap-2">
+                  <button onClick={async()=>{ try{ await navigator.clipboard.writeText(icsText); alert('已複製到剪貼簿'); }catch{} }} className="px-3 py-1.5 rounded-xl border">複製</button>
+                  <button onClick={()=>{ const ok = download(\`diet-\${Date.now()}.ics\`, icsText, 'text/calendar;charset=utf-8'); if (!ok) alert('下載被阻擋，請手動複製。'); }} className="px-3 py-1.5 rounded-xl bg-slate-900 text-white">下載檔案</button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          <footer className="py-8 text-center text-xs text-slate-500">
+            © \${new Date().getFullYear()} 食記AI — 自然語言飲食日誌。此頁面僅供個人紀錄與估算參考，實際營養以專業標示為準。
+          </footer>
+        </div>
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+  </script>
+</body>
+</html>
